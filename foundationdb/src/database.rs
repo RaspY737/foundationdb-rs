@@ -262,6 +262,23 @@ where
     }
 }
 
+/// Per-attempt metrics collected by [`Database::run_with_attempt_metrics`].
+#[derive(Debug, Clone)]
+pub struct AttemptMetrics {
+    /// Zero-based attempt index (0 = first try, 1 = first retry, …)
+    pub attempt: u32,
+    /// FDB read version for this attempt (-1 if not captured by the caller)
+    pub read_version: i64,
+    /// FDB committed version — `Some` only on the attempt that successfully committed
+    pub committed_version: Option<i64>,
+    /// FDB error code if this attempt failed and was retried, `None` on success
+    pub error_code: Option<i32>,
+    /// Whether the FDB error indicated a maybe-committed state
+    pub maybe_committed: bool,
+    /// Wall-clock duration of this attempt in milliseconds (closure + commit)
+    pub duration_ms: u64,
+}
+
 /// Represents a FoundationDB database
 ///
 /// A mutable, lexicographically ordered mapping from binary keys to binary values.
@@ -672,6 +689,86 @@ impl Database {
             Err(err) => {
                 hooks.on_complete();
                 Err((err, metrics.get_metrics_data()))
+            }
+        }
+    }
+
+    /// Runs a transactional function with per-attempt metrics (committed_version, error codes,
+    /// timing). Returns the closure result alongside a Vec of AttemptMetrics — one per attempt.
+    /// The `read_version` field is set to -1 here; callers should capture it inside the closure.
+    pub async fn run_with_attempt_metrics<F, Fut, T>(
+        &self,
+        closure: F,
+    ) -> Result<(T, Vec<AttemptMetrics>), FdbBindingError>
+    where
+        F: Fn(RetryableTransaction, MaybeCommitted) -> Fut,
+        Fut: Future<Output = Result<T, FdbBindingError>>,
+    {
+        let mut maybe_committed_transaction = false;
+        let mut transaction = self.create_retryable_trx()?;
+        let mut attempt_metrics: Vec<AttemptMetrics> = Vec::new();
+        let mut attempt: u32 = 0;
+
+        loop {
+            let start = Instant::now();
+            let result_closure = closure(
+                transaction.clone(),
+                MaybeCommitted(maybe_committed_transaction),
+            )
+            .await;
+
+            if let Err(e) = result_closure {
+                if let Some(fdb_err) = e.get_fdb_error() {
+                    maybe_committed_transaction = fdb_err.is_maybe_committed();
+                    attempt_metrics.push(AttemptMetrics {
+                        attempt,
+                        read_version: -1,
+                        committed_version: None,
+                        error_code: Some(fdb_err.code()),
+                        maybe_committed: fdb_err.is_maybe_committed(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    });
+                    match transaction.on_error(fdb_err).await {
+                        Ok(Ok(t)) => { attempt += 1; transaction = t; continue; }
+                        Ok(Err(non_retryable)) => return Err(FdbBindingError::from(non_retryable)),
+                        Err(binding_err) => return Err(binding_err),
+                    }
+                }
+                return Err(e);
+            }
+
+            let commit_result = transaction.commit().await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+
+            match commit_result {
+                Err(err) => return Err(err),
+                Ok(Ok(committed)) => {
+                    let cv = committed.committed_version().ok();
+                    attempt_metrics.push(AttemptMetrics {
+                        attempt,
+                        read_version: -1,
+                        committed_version: cv,
+                        error_code: None,
+                        maybe_committed: false,
+                        duration_ms,
+                    });
+                    return Ok((result_closure.unwrap(), attempt_metrics));
+                }
+                Ok(Err(commit_error)) => {
+                    maybe_committed_transaction = commit_error.is_maybe_committed();
+                    attempt_metrics.push(AttemptMetrics {
+                        attempt,
+                        read_version: -1,
+                        committed_version: None,
+                        error_code: Some(commit_error.code()),
+                        maybe_committed: commit_error.is_maybe_committed(),
+                        duration_ms,
+                    });
+                    match commit_error.on_error().await {
+                        Ok(t) => { attempt += 1; transaction = RetryableTransaction::new(t); continue; }
+                        Err(non_retryable) => return Err(FdbBindingError::from(non_retryable)),
+                    }
+                }
             }
         }
     }
